@@ -5,6 +5,7 @@
 ```bash
 freehand login            # Continue with ChatGPT: requests count toward your ChatGPT plan (Plus or Pro)
 freehand login anthropic  # or save an API key instead (also: login openai); it is asked for, never an argument
+freehand login grok       # or sign in to your SuperGrok subscription: a code to confirm on xAI's page
 freehand status           # which credentials are there
 cd your/project
 freehand                  # interactive session in this directory
@@ -41,8 +42,27 @@ list back at any time.
 | OpenAI Responses (default) | none | `freehand login` (ChatGPT plan), `freehand login openai` or `OPENAI_API_KEY` |
 | Anthropic Messages | `--provider anthropic` | `freehand login anthropic` or `ANTHROPIC_API_KEY` |
 | OpenAI-compatible Chat Completions | `--provider openai-chat --api-base <url> --api-key-env <VAR>` | the variable you name, or `freehand login --key-env <VAR>` |
+| xAI (Grok) | none once `freehand login grok` or `freehand login xai` made it the default | `freehand login grok` (SuperGrok plan), `freehand login xai` or `XAI_API_KEY` |
 
 Claude subscriptions cannot be used; Claude models need an API key.
+
+### Grok (SuperGrok)
+
+`freehand login grok` signs in to xAI with a device code: it prints a page and a code, opens the page in your browser
+(`--no-browser` only prints it; any browser, on any machine, will do) and waits until you confirm the code there. The
+tokens are kept in `~/.freehand/auth.json` and refreshed when they are about to expire; requests go to
+`https://api.x.ai/v1` (Chat Completions) and count toward your SuperGrok subscription. The first credential you add
+becomes the provider of new sessions (`"auth": "grok"`); `--default` makes it so when you have others.
+`freehand logout grok` asks xAI to revoke the sign-in and removes it.
+
+xAI has no sign-in registration for other apps, so Freehand uses the public client ID of xAI's own grok CLI.
+`FREEHAND_XAI_CLIENT_ID` replaces it (and `FREEHAND_XAI_AUTH_BASE` the sign-in service's address, for testing).
+
+The sign-in is only ever sent to xAI's own address: `"auth": "grok"` anywhere else is an error, and an `--api-base`
+for another service leaves a Grok default's sign-in behind. Choosing the key (`freehand login xai`, or xAI on the page
+or in `/login`) writes `"auth": "api_key"`, so the key signs even while you are signed in. With `"auth": "auto"` at
+`https://api.x.ai/v1`, the sign-in signs requests when there is one, before `XAI_API_KEY`, as the ChatGPT sign-in does
+at OpenAI's address.
 
 Choose a frontier model, such as GPT-6-astra, Claude Opus 5.5 or Gemini 4 Carbon. Freehand leaves the decisions to the
 model; with lower-tier models (GPT-6 Sol, Claude Sonnet 5.5, DeepSeek V4.1 Flash) the paper found each model's
@@ -105,8 +125,8 @@ sharing.
 | `/status`, `/usage` | model, credentials, context, token use, MCP servers and skills |
 | `/new` (or `/clear`), `/rename` | start a fresh session (in the same folder, as trusted as this one), name this one |
 | `/mcp` | your MCP servers; pick one to list its tools (`/mcp NAME`) |
-| `/login` | continue with ChatGPT or paste an API key (typed unseen) |
-| `/logout` | remove the ChatGPT sign-in or a saved key; asks which when there are several |
+| `/login` | continue with ChatGPT or Grok, or paste an API key (typed unseen) |
+| `/logout` | remove a sign-in (ChatGPT, Grok) or a saved key; asks which when there are several |
 | `/help`, `/quit` (or `/exit`) | commands by group and the keys; leave |
 
 With `auto`, supported terminals notify Freehand when their appearance changes. Other terminals are detected at
@@ -343,7 +363,7 @@ is off when the working directory is your home directory.
 
 | Path | Contents |
 |---|---|
-| `~/.freehand/auth.json` | credentials (mode 0600): the ChatGPT sign-in and saved API keys |
+| `~/.freehand/auth.json` | credentials (mode 0600): the ChatGPT and Grok sign-ins and saved API keys |
 | `~/.freehand/config.json` | your settings: every key is in [config.md](config.md) |
 | `~/.freehand/AGENTS.md` | your own instructions for every session |
 | `~/.freehand/skills/` | your skills |

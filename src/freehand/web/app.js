@@ -4370,7 +4370,7 @@ async function send(mode = "steer") {
     view.sentPics = null;
     giveBack();
     notice(err.message);
-    if (/freehand login/.test(err.message)) connect("chatgpt");
+    if (/freehand login/.test(err.message)) connect(/freehand login grok/.test(err.message) ? "grok" : "chatgpt");
   } finally {
     view.sending = false;
   }

@@ -1311,11 +1311,11 @@
         ...data.presets.filter((p) => !["chatgpt", "custom", "ollama", "lmstudio"].includes(p.id)),
         ...["ollama", "lmstudio", "custom"].map((id) => data.presets.find((p) => p.id === id)).filter(Boolean)];
       // the service a connection is to; none for a gateway, which routes each model where its name says, whatever
-      // the endpoint left beside it
+      // the endpoint left beside it. A sign-in and a key to the same address (xAI's) are two services.
+      const signInOf = (config) => ["chatgpt", "grok"].includes(config.auth) ? config.auth : "";
       const serviceOf = (p) => p.config.gateway ? null : data.presets.find((x) => x.name === p.name)
         || data.presets.find((x) => x.id !== "custom" && (x.config.api_base || "") === (p.config.api_base || "")
-          && x.config.provider === p.config.provider
-          && (x.config.auth === "chatgpt") === (p.config.auth === "chatgpt"));
+          && x.config.provider === p.config.provider && signInOf(x.config) === signInOf(p.config));
       const mark = (p) => {
         const initial = ((p.name || "?").trim() || "?").slice(0, 1).toUpperCase(), service = serviceOf(p);
         if (p.config.gateway) return brandTile([], initial);
@@ -1328,7 +1328,7 @@
       const signs = (p) => p.config.provider === "copilot" || p.config.auth === "chatgpt"
         || (serviceOf(p)?.id === "chatgpt");
       const state = (p) => p.credential?.ready ? ["ok", tr("Ready", "可以使用")]
-        : signs(p) || p.config.auth === "google" ? ["warn", tr("Needs you to sign in", "需要登录")]
+        : signs(p) || ["google", "grok"].includes(p.config.auth) ? ["warn", tr("Needs you to sign in", "需要登录")]
           : ["warn", tr("Needs an API key", "需要 API 密钥")];
       const save = async (p, change, key = null) => {
         await post("connection", { id: p.id, name: p.name, config: { ...p.config, ...change }, key });
@@ -1440,6 +1440,14 @@
             return sub(tr("ChatGPT", "ChatGPT"), tr("Sign in with your ChatGPT plan to use it.",
               "用你的 ChatGPT 订阅登录后即可使用。"), button(tr("Sign in with ChatGPT", "使用 ChatGPT 登录"),
               () => signIn(() => request("connections").then((d) => { data = d; if (active(body)) draw(); })), "ink"));
+          }
+          if (p.config.auth === "grok") {
+            if (p.credential?.ready) return sub("Grok", tr("Signed in with your SuperGrok subscription.",
+              "已用你的 SuperGrok 订阅登录。"));
+            return sub("Grok", tr("Sign in with your SuperGrok subscription to use it.",
+              "用你的 SuperGrok 订阅登录后即可使用。"), button(tr("Sign in with Grok", "使用 Grok 登录"),
+              () => signIn(() => request("connections").then((d) => { data = d; if (active(body)) draw(); }), "grok"),
+              "ink"));
           }
           // Vertex AI: Google's own tools keep the sign-in; there is no key to paste here
           if (p.config.auth === "google") return sub(tr("Google Cloud sign-in", "Google Cloud 登录"),
@@ -1715,6 +1723,7 @@
             tile.dataset.service = preset.id;
             const hint = preset.id === "copilot" ? tr("Your Copilot subscription, official SDK", "Copilot 订阅，官方 SDK")
               : preset.id === "chatgpt" ? tr("Your ChatGPT plan, no key", "用 ChatGPT 订阅，无需密钥")
+              : preset.id === "grok" ? tr("Your SuperGrok subscription, no key", "用 SuperGrok 订阅，无需密钥")
               : ["ollama", "lmstudio"].includes(preset.id) ? tr("Runs on this computer", "在本机运行")
                 : preset.id === "custom" ? tr("Any compatible endpoint", "任意兼容接口")
                   : preset.config.auth === "google" ? tr("Google Cloud sign-in, no key", "Google Cloud 登录，无需密钥")
@@ -1854,6 +1863,11 @@
           nodes.push(actions(tr("Opens ChatGPT in your browser to sign in.", "将在浏览器中打开 ChatGPT 登录。"),
             button(ready ? tr("Add", "添加") : tr("Sign in with ChatGPT", "使用 ChatGPT 登录"),
               () => ready ? create() : signIn(create), "ink")));
+        } else if (preset.id === "grok") {
+          const ready = data.items.some((p) => p.config.auth === "grok" && p.credential?.ready);
+          nodes.push(actions(tr("Shows a code to confirm on xAI's page.", "将显示一个代码，请在 xAI 页面上确认。"),
+            button(ready ? tr("Add", "添加") : tr("Sign in with Grok", "使用 Grok 登录"),
+              () => ready ? create() : signIn(create, "grok"), "ink")));
         } else nodes.push(actions("", button(tr("Add connection", "添加连接"), create, "ink")));
         return nodes;
       };
@@ -1887,9 +1901,10 @@
               window.open(signin.url, "_blank", "noopener");
               const link = el("a", "", tr("Open sign-in page", "打开登录页面"));
               link.href = signin.url; link.target = "_blank"; link.rel = "noopener noreferrer";
-              notice.replaceChildren(text(signin.code
-                ? tr(`Enter code ${signin.code} on GitHub.`, `在 GitHub 上输入设备码 ${signin.code}。`)
-                : tr("Finish signing in in your browser.", "请在浏览器中完成登录。")), link);
+              notice.replaceChildren(text(!signin.code ? tr("Finish signing in in your browser.", "请在浏览器中完成登录。")
+                : service === "grok" ? tr(`Confirm code ${signin.code} on xAI's page.`,
+                  `在 xAI 页面上确认代码 ${signin.code}。`)
+                  : tr(`Enter code ${signin.code} on GitHub.`, `在 GitHub 上输入设备码 ${signin.code}。`)), link);
             }
             if (signin?.done) { await then(); return; }
             await new Promise((r) => setTimeout(r, 1500));
@@ -1960,7 +1975,8 @@
       };
       // what a row says under its name: the model, then whether it can be used yet
       const status = (p) => {
-        const source = p.credential?.source, signs = p.config.auth === "chatgpt" || p.config.provider === "copilot";
+        const source = p.credential?.source, signs = ["chatgpt", "grok"].includes(p.config.auth)
+          || p.config.provider === "copilot";
         const said = { environment: tr("Key from environment", "密钥来自环境变量"), saved: tr("Key saved", "密钥已保存"),
           "sign-in": tr("Signed in", "已登录"), none: tr("No key needed", "无需密钥") }[source];
         return [p.config.model || p.default_model || tr("Service default", "服务默认"),
@@ -2091,7 +2107,8 @@
       const provider = select(data.providers.map((p) => [p, protocols[p] || p]), values.provider || "openai-responses");
       provider.setAttribute("aria-label", "Protocol");
       const authentication = select([["auto", tr("Automatic", "自动")], ["api_key", tr("API key", "API 密钥")],
-        ["chatgpt", tr("ChatGPT sign-in", "ChatGPT 登录")], ["google", tr("Google Cloud sign-in", "Google Cloud 登录")],
+        ["chatgpt", tr("ChatGPT sign-in", "ChatGPT 登录")], ["grok", tr("Grok sign-in", "Grok 登录")],
+        ["google", tr("Google Cloud sign-in", "Google Cloud 登录")],
         ["none", tr("No authentication", "无需认证")]],
       values.auth || "auto");
       authentication.setAttribute("aria-label", "Authentication");
@@ -2481,7 +2498,7 @@
       // A key means nothing to a ChatGPT sign-in or to a local server without authentication.
       const showKey = () => {
         keyCard.hidden = provider.value === "copilot" || (Boolean(profile)
-          && ["chatgpt", "none"].includes(authentication.value));
+          && ["chatgpt", "grok", "none"].includes(authentication.value));
       };
       authentication.addEventListener("change", showKey);
       showKey();

@@ -5,6 +5,9 @@ The first sign-in registers this app with `client_id=dynamic_agent_client`; Open
 the user and workspace, which every later sign-in and refresh uses. The access token is a Bearer token for the normal
 `api.openai.com/v1/responses` endpoint and draws on the user's ChatGPT plan usage.
 
+Sign in with Grok: xAI's OAuth device authorization (RFC 8628) gives a Bearer token for `api.x.ai/v1` that draws on the
+person's SuperGrok subscription. It is kept under "grok" in the same file.
+
 Credentials live in $FREEHAND_HOME/auth.json (default ~/.freehand), written atomically with mode 0600. Tokens are never
 logged or printed. Standard library only, Python 3.9+.
 """
@@ -51,6 +54,15 @@ REFRESH_MARGIN_S = 300           # refresh this close to expiry so no request st
 # Refresh errors after which the token set is unusable: clear it and sign in again with the issued client ID.
 TERMINAL_REFRESH_ERRORS = {"invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired",
                            "refresh_token_invalidated", "refresh_token_reused"}
+# xAI registers no clients for other apps: the sign-in uses the public client of xAI's own grok CLI.
+GROK_CLIENT_ID = "b1a00492-073a-47ea-816f-4c329264a828"
+GROK_SCOPE = "openid profile email offline_access grok-cli:access api:access"
+GROK_LOGIN = "`freehand login grok`"
+DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+XAI_API_BASE = "https://api.x.ai/v1"    # the only address the Grok sign-in is ever sent to, whatever auth says
+GROK_ADDRESS = f"Grok sign-in requires xAI's own Chat Completions endpoint, {XAI_API_BASE}."
+XAI_KEY_ENV = "XAI_API_KEY"
+SUBSCRIPTIONS = ("chatgpt", "grok")     # sign-ins paid by the month: their cost is only what the tokens would cost
 
 
 class AuthError(Exception):
@@ -83,6 +95,14 @@ def home() -> Path:
 
 def auth_base() -> str:
     return (os.environ.get("FREEHAND_AUTH_BASE") or "https://auth.openai.com").rstrip("/")
+
+
+def grok_auth_base() -> str:
+    return (os.environ.get("FREEHAND_XAI_AUTH_BASE") or "https://auth.x.ai").rstrip("/")
+
+
+def grok_client_id() -> str:
+    return os.environ.get("FREEHAND_XAI_CLIENT_ID") or GROK_CLIENT_ID
 
 
 def b64url(data: bytes) -> str:
@@ -250,6 +270,42 @@ class Store:
             self.save(data)
             return acct["access_token"]
 
+    def grok(self) -> dict[str, Any] | None:
+        return self.load().get("grok")
+
+    def has_grok_login(self) -> bool:
+        record = self.grok()
+        return bool(record and record.get("refresh_token"))
+
+    def grok_token(self, force_refresh: bool = False, timeout: float = 60) -> str:
+        """A valid access token from the Grok sign-in, refreshed like access_token() refreshes ChatGPT's."""
+        record = self.grok()
+        if not record or not record.get("refresh_token"):
+            raise NeedLogin(f"not signed in with Grok; run {GROK_LOGIN}")
+        if not force_refresh and float(record["expires_at"]) - REFRESH_MARGIN_S > time.time():
+            return record["access_token"]
+        seen = record.get("access_token")
+        with self._locked():
+            data = self.load()                       # another process may have refreshed while we waited
+            record = data.get("grok")
+            if not record or not record.get("refresh_token"):
+                raise NeedLogin(f"not signed in with Grok; run {GROK_LOGIN}")
+            fresh = float(record["expires_at"]) - REFRESH_MARGIN_S > time.time()
+            if fresh and (not force_refresh or record.get("access_token") != seen):
+                return record["access_token"]
+            try:
+                token = grok_post("/oauth2/token", {"grant_type": "refresh_token", "client_id": record["client_id"],
+                                                    "refresh_token": record["refresh_token"]}, timeout=timeout)
+            except OAuthRefused as exc:
+                if exc.code not in TERMINAL_REFRESH_ERRORS:
+                    raise
+                _clear_tokens(record)
+                self.save(data)
+                raise NeedLogin(f"the Grok sign-in is no longer valid ({exc.code}); run {GROK_LOGIN}") from None
+            _apply_grok_tokens(record, token)
+            self.save(data)
+            return record["access_token"]
+
 
 def _clear_tokens(acct: dict[str, Any]) -> None:
     for key in ("access_token", "refresh_token", "id_token", "expires_at"):
@@ -401,15 +457,16 @@ def login(store: Store, *, new_account: bool = False, port: int = DEFAULT_PORT,
     claims = check_id_token(token["id_token"], issued, nonce)
     if reauth and existing.get("subject") and claims["sub"] != existing["subject"]:
         raise AuthError("signed in as a different account; use `freehand login --new-account` to add it")
-    data = store.load()
-    acct = data["accounts"].get(claims["sub"]) or {}
-    first = not acct.get("client_id")
-    acct.update(subject=claims["sub"], email=claims.get("email"), issuer=claims.get("iss"),
-                client_id=issued, ext_agent_host_id=host_id)
-    _apply_token_response(acct, token)
-    data["accounts"][claims["sub"]] = acct
-    data["active"] = claims["sub"]
-    store.save(data)
+    with store._locked():                   # the file also holds the Grok sign-in, whose refreshes rotate its token
+        data = store.load()
+        acct = data["accounts"].get(claims["sub"]) or {}
+        first = not acct.get("client_id")
+        acct.update(subject=claims["sub"], email=claims.get("email"), issuer=claims.get("iss"),
+                    client_id=issued, ext_agent_host_id=host_id)
+        _apply_token_response(acct, token)
+        data["accounts"][claims["sub"]] = acct
+        data["active"] = claims["sub"]
+        store.save(data)
     return acct, first
 
 
@@ -417,7 +474,8 @@ def logout(store: Store) -> bool:
     """Revoke the refresh token, then clear the tokens. Keeps the issued client ID and the host ID.
     Returns whether revocation was confirmed."""
     data = store.load()
-    acct = data["accounts"].get(data["active"]) if data["active"] else None
+    subject = data["active"]
+    acct = data["accounts"].get(subject) if subject else None
     if not acct or not acct.get("refresh_token"):
         return True
     revoked = False
@@ -434,8 +492,14 @@ def logout(store: Store) -> bool:
         except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError, KeyError):
             pass
         time.sleep(1.0 * (attempt + 1))
-    _clear_tokens(acct)
-    store.save(data)
+    # Read again: while OpenAI was asked, another process may have saved a Grok refresh (which rotates its refresh
+    # token) or a key, and the snapshot from before would put the retired values back.
+    with store._locked():
+        data = store.load()
+        acct = data["accounts"].get(subject)
+        if acct:
+            _clear_tokens(acct)
+            store.save(data)
     return revoked
 
 
@@ -520,3 +584,108 @@ def google_token(force_refresh: bool = False) -> str:
         except google.auth.exceptions.TransportError as exc:
             raise AuthError(f"Google's sign-in service could not be reached: {exc}") from None
         return str(creds.token)
+
+
+# ---- Grok (xAI) ---------------------------------------------------------------------------------------------------- #
+class OAuthRefused(AuthError):
+    """xAI's sign-in service answered with an OAuth error (RFC 6749 5.2, RFC 8628 3.5); *code* is its error code."""
+
+    def __init__(self, status: int, code: str | None) -> None:
+        super().__init__(f"xAI's sign-in service refused (HTTP {status}, {code or 'no error code'})")
+        self.status = status
+        self.code = code
+
+
+def grok_post(path: str, fields: dict[str, str], timeout: float = 60) -> dict[str, Any]:
+    try:
+        return post_form(f"{grok_auth_base()}{path}", fields, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        raise OAuthRefused(exc.code, error_code(exc.read().decode("utf-8", "replace"))) from None
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        raise AuthError(f"xAI's sign-in service could not be reached ({exc.__class__.__name__})") from None
+    except ValueError:
+        raise AuthError("xAI's sign-in service answered with something other than JSON") from None
+
+
+def _apply_grok_tokens(record: dict[str, Any], token: dict[str, Any]) -> None:
+    """Take a token response into the Grok record. A refresh may leave the refresh token out: the one there is then
+    stays valid (RFC 6749 6)."""
+    if not token.get("access_token"):
+        raise AuthError("xAI's token response has no access token")
+    refresh = token.get("refresh_token") or record.get("refresh_token")
+    if not refresh:
+        raise AuthError("xAI's token response has no refresh token, so the sign-in could not be kept")
+    if token.get("expires_in"):
+        expires_at = time.time() + float(token["expires_in"])
+    else:                       # expires_in is only recommended: then the access token's own expiry
+        try:
+            expires_at = float(jwt_claims(token["access_token"])["exp"])
+        except (AuthError, KeyError, TypeError, ValueError):
+            raise AuthError("xAI's token response does not say when the access token expires") from None
+    record.update(access_token=token["access_token"], refresh_token=refresh, expires_at=expires_at,
+                  saved_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    if token.get("id_token"):   # shown to the person only: who signed in
+        record["email"] = jwt_claims(token["id_token"]).get("email")
+
+
+def grok_login(store: Store, notify: Callable[[str, str], Any], *, sleep: Callable[[float], Any] = time.sleep,
+               timeout: float = 900) -> dict[str, Any]:
+    """xAI's device sign-in: *notify* is given the page where the person confirms the sign-in and the code it shows,
+    then the token endpoint is asked, as often as xAI allows, until they have. Returns the saved record."""
+    client_id = grok_client_id()
+    device = grok_post("/oauth2/device/code", {"client_id": client_id, "scope": GROK_SCOPE, "referrer": "freehand"})
+    for field in ("device_code", "user_code", "verification_uri"):
+        if not device.get(field):
+            raise AuthError(f"xAI's device authorization answer has no {field}")
+    notify(device.get("verification_uri_complete") or device["verification_uri"], device["user_code"])
+    interval = float(device.get("interval") or 5)       # RFC 8628 3.2: five seconds when xAI names none
+    deadline = time.monotonic() + timeout
+    while True:
+        sleep(interval)
+        if time.monotonic() > deadline:
+            raise AuthError("timed out waiting for the code to be confirmed")
+        try:
+            token = grok_post("/oauth2/token", {"grant_type": DEVICE_GRANT, "client_id": client_id,
+                                                "device_code": device["device_code"]})
+            break
+        except OAuthRefused as exc:
+            if exc.code == "authorization_pending":
+                continue
+            if exc.code == "slow_down":
+                interval += 5                           # RFC 8628 3.5: for this and every later request
+                continue
+            if exc.code == "expired_token":
+                raise AuthError(f"the code expired before it was confirmed; run {GROK_LOGIN} again") from None
+            if exc.code == "access_denied":
+                raise AuthError("the sign-in was declined on xAI's page") from None
+            raise
+    record: dict[str, Any] = {"client_id": client_id}
+    _apply_grok_tokens(record, token)
+    with store._locked():
+        data = store.load()
+        data["grok"] = record
+        store.save(data)
+    return record
+
+
+def grok_logout(store: Store) -> bool:
+    """Forget the Grok sign-in, after asking xAI to revoke its refresh token at the revocation endpoint its OpenID
+    configuration names. Returns whether xAI confirmed that; the sign-in is removed here either way."""
+    record = store.grok()
+    if not record:
+        return True
+    revoked = not record.get("refresh_token")             # already cleared: nothing left to revoke
+    if not revoked:
+        try:
+            config = get_json(f"{grok_auth_base()}/.well-known/openid-configuration", timeout=10)
+            post_form(config["revocation_endpoint"], {"token": record["refresh_token"],
+                                                      "token_type_hint": "refresh_token",
+                                                      "client_id": record["client_id"]}, timeout=10)
+            revoked = True
+        except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError, KeyError, TypeError):
+            pass                                          # the return value tells the person it was not confirmed
+    with store._locked():
+        data = store.load()
+        data.pop("grok", None)
+        store.save(data)
+    return revoked

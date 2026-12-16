@@ -40,7 +40,7 @@ from freehand import (__version__, attachments, connections, export, mcp, modeli
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, providers
-from freehand.runtime.agent import plan_signs
+from freehand.runtime.agent import grok_signs, plan_signs
 
 WEB = Path(__file__).resolve().parent / "web"
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -242,7 +242,7 @@ class Hub:
         self.controllers: dict[str, Controller] = {}
         self.lock = threading.Lock()
         self._signin_lock = threading.Lock()
-        self.signin: dict[str, Any] = {}             # the ChatGPT sign-in under way, if any: its address, how it ended
+        self.signin: dict[str, Any] = {}             # the sign-in under way, if any: its address, how it ended
         self.build = ""                              # set by a background server (daemon.py), for its client
         self.active = time.time()                    # the last request: a background server ends once idle
         self.workbench = workbench.Workbench(self)
@@ -492,6 +492,10 @@ class Hub:
         rows = [{"id": "chatgpt", "label": "ChatGPT", "present": signed_in, "source": "sign-in" if signed_in else "",
                  "detail": str(acct.get("email") or acct.get("plan") or "") if signed_in else "", "primary": True}]
         rows[0]["name"] = "ChatGPT"
+        grok = store.grok() if store.has_grok_login() else None
+        rows.append({"id": "grok", "name": "Grok", "label": "Grok", "present": bool(grok),
+                     "source": "sign-in" if grok else "", "detail": str(grok.get("email") or "") if grok else "",
+                     "provider": providers.CHAT, "primary": False})
         from freehand.runtime import copilot
         ready = copilot.ready()
         rows.append({"id": "copilot", "name": "GitHub Copilot", "label": "GitHub Copilot",
@@ -527,6 +531,8 @@ class Hub:
             return "copilot"
         if name == providers.RESPONSES and base == own:
             return "chatgpt" if plan_signs(s) else "openai"
+        if grok_signs(s):
+            return "grok"
         return session.service_of(name, base)
 
     def settings(self, cwd: Path | None) -> dict[str, Any]:
@@ -557,7 +563,8 @@ class Hub:
         _, provider, env = KEYS[service]
         store = auth.Store()
         from freehand.runtime import copilot
-        others = store.has_login() or copilot.ready() or any(providers.api_key(v[2]) for v in KEYS.values())
+        others = (store.has_login() or store.has_grok_login() or copilot.ready()
+                  or any(providers.api_key(v[2]) for v in KEYS.values()))
         preset = self.preset(service) if make_default or not others else None
         store.set_api_key(env, key.strip())
         if preset is not None:
@@ -570,6 +577,9 @@ class Hub:
             return
         if service == "chatgpt":
             session.set_default_provider(providers.RESPONSES, self.preset(service))
+            return
+        if service == "grok":
+            session.set_default_provider(providers.CHAT, session.service_settings(service))
             return
         if service not in KEYS:
             raise ApiError(400, f"Unknown service {service!r}.")
@@ -600,6 +610,8 @@ class Hub:
                 raise ApiError(400, str(exc)) from None
         elif service == "chatgpt":
             auth.logout(store)
+        elif service == "grok":
+            auth.grok_logout(store)
         else:
             raise ApiError(400, "There is no such credential.")
 
@@ -638,6 +650,32 @@ class Hub:
             self.signin = state
         threading.Thread(target=run, name="freehand-copilot-signin", daemon=True).start()
         ready.wait(1)
+        return dict(state)
+
+    def sign_in_grok(self) -> dict[str, Any]:
+        """Start xAI's device sign-in: the page shows the address and the code to confirm there, and settings() says
+        when it is done."""
+        state: dict[str, Any] = {"url": None, "code": None, "error": None, "done": False, "service": "grok"}
+        ready = threading.Event()
+
+        def notify(url: str, code: str) -> None:
+            state.update(url=url, code=code)
+            ready.set()
+
+        def run() -> None:
+            try:
+                auth.grok_login(auth.Store(), notify)
+                state["done"] = True
+            except Exception as exc:  # noqa: BLE001  (AuthError, no network: both are told to the person)
+                state["error"] = str(exc) or exc.__class__.__name__
+            finally:
+                ready.set()
+        with self._signin_lock:
+            if self.signin.get("service") == "grok" and not (self.signin.get("done") or self.signin.get("error")):
+                return dict(self.signin)
+            self.signin = state
+        threading.Thread(target=run, name="freehand-grok-signin", daemon=True).start()
+        ready.wait(20)
         return dict(state)
 
     def sign_in(self) -> dict[str, Any]:
@@ -1160,6 +1198,8 @@ class Handler(BaseHTTPRequestHandler):
                 return {"signin": hub.sign_in()}
             if data.get("service") == "copilot":
                 return {"signin": hub.sign_in_copilot(data.get("allow_plaintext") is True)}
+            if data.get("service") == "grok":
+                return {"signin": hub.sign_in_grok()}
             hub.save_key(str(data.get("service")), str(data.get("key") or ""),
                          make_default=bool(data.get("default")))
             return hub.settings(hub.location(data))

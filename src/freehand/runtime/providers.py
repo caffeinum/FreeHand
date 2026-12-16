@@ -1042,8 +1042,12 @@ class Chat:
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        if "openrouter.ai" in (urllib.parse.urlparse(str(agent.cfg["api_base"])).hostname or "").lower():
+        host = (urllib.parse.urlparse(str(agent.cfg["api_base"])).hostname or "").lower()
+        if "openrouter.ai" in host:
             headers["x-session-id"] = str(uuid.UUID(agent.meta["session_id"]))
+        if kind == "grok" or host == "api.x.ai":
+            # xAI keeps the turns of one conversation on one prompt cache when they carry the same ID
+            headers["x-grok-conv-id"] = str(uuid.UUID(agent.meta["session_id"]))
         url = str(agent.cfg["api_base"]).rstrip("/") + "/chat/completions"
         body = self.body(agent)
         agent.sending(body, "messages")

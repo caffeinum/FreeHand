@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from freehand import __version__, session
+from freehand.runtime import auth
 from freehand.runtime.agent import image_mime
 
 MAX_OUTPUT_LINES = 400
@@ -355,11 +356,11 @@ def export_html(d: Path) -> str:
     if meta:
         inp = int(meta.get("input_tokens") or 0)
         cached = f"{100 * int(meta.get('cached_tokens') or 0) / inp:.0f}%" if inp else "–"
-        cost = (("≈" if meta.get("auth") == "chatgpt" else "") + f"${float(meta.get('cost_usd') or 0):.2f}"
+        cost = (("≈" if meta.get("auth") in auth.SUBSCRIPTIONS else "") + f"${float(meta.get('cost_usd') or 0):.2f}"
                 if meta.get("cost_known", True) else "unknown")
         stats = [("Model calls", str(meta.get("model_calls", 0))), ("Tool calls", str(meta.get("tool_calls", 0))),
                  ("Input tokens", f"{inp:,}"), ("Cached", cached), ("Output tokens", f"{int(meta.get('output_tokens') or 0):,}"),
-                 ("Cost at API prices" if meta.get("auth") == "chatgpt" else "Cost", cost),
+                 ("Cost at API prices" if meta.get("auth") in auth.SUBSCRIPTIONS else "Cost", cost),
                  ("Context edits", str(meta.get("transcript_edits", 0)))]
     started = str(s.get("created") or "").replace("T", " ")[:16]
     head = (f'<header><h1>{html.escape(title)}</h1><div class="meta">{html.escape(str(cfg.get("model") or ""))} · '

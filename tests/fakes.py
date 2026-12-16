@@ -243,3 +243,85 @@ def signed_in_store(home: Path, *, access="access-0", expires_in=3600.0, client_
               "scopes": ["chatgpt.tokens.use.direct"] if plan else []}
     (home / "auth.json").write_text(json.dumps({"active": "user-1", "accounts": {"user-1": record}}))
     return home / "auth.json"
+
+
+DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+
+
+class FakeXAIAuth:
+    """xAI's sign-in endpoints as far as Freehand uses them: device authorization, the token endpoint (device-code
+    polls and refreshes), OIDC discovery and revocation. *answers* scripts the device-code polls: one OAuth error code
+    each until they run out, then the tokens. Records every form it receives."""
+
+    def __init__(self, answers=(), interval=3):
+        self.answers = list(answers)
+        self.interval = interval
+        self.refresh_error = None             # (status, OAuth error code) to make refreshes fail
+        self.rotate = True                    # False: a refresh answers without a new refresh token
+        self.device_forms: list[dict] = []
+        self.token_forms: list[dict] = []
+        self.revoked: list[dict] = []
+        self.issued = 0
+        srv = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path == "/.well-known/openid-configuration":
+                    send_json(self, 200, {"revocation_endpoint": srv.url + "/oauth2/revoke"})
+                else:
+                    send_json(self, 404, {"error": "not_found"})
+
+            def do_POST(self):
+                form = {k: v[0] for k, v in urllib.parse.parse_qs(
+                    self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()).items()}
+                if self.path == "/oauth2/device/code":
+                    srv.device_forms.append(form)
+                    send_json(self, 200, {"device_code": "device-1", "user_code": "ABCD-1234",
+                                          "verification_uri": srv.url + "/device",
+                                          "verification_uri_complete": srv.url + "/device?user_code=ABCD-1234",
+                                          "expires_in": 900, "interval": srv.interval})
+                elif self.path == "/oauth2/revoke":
+                    srv.revoked.append(form)
+                    send_json(self, 200, {})
+                elif self.path == "/oauth2/token":
+                    srv.token_forms.append(form)
+                    srv.answer_token(self, form)
+                else:
+                    send_json(self, 404, {"error": "not_found"})
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL},
+                         daemon=True).start()
+
+    def answer_token(self, handler, form):
+        if form.get("grant_type") == DEVICE_GRANT and self.answers:
+            send_json(handler, 400, {"error": self.answers.pop(0)})
+            return
+        if form.get("grant_type") == "refresh_token" and self.refresh_error:
+            send_json(handler, self.refresh_error[0], {"error": self.refresh_error[1]})
+            return
+        self.issued += 1
+        token = {"access_token": f"grok-access-{self.issued}", "token_type": "Bearer", "expires_in": 3600,
+                 "id_token": fake_jwt({"sub": "xai-user-1", "email": "dev@example.com"})}
+        if self.rotate or form.get("grant_type") != "refresh_token":
+            token["refresh_token"] = f"grok-refresh-{self.issued}"
+        send_json(handler, 200, token)
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def grok_signed_in(home: Path, *, expires_in=3600.0, client_id="b1a00492-073a-47ea-816f-4c329264a828"):
+    """Add an already signed-in Grok record to auth.json, keeping whatever else is there."""
+    home.mkdir(parents=True, exist_ok=True)
+    path = home / "auth.json"
+    data = json.loads(path.read_text()) if path.exists() else {}
+    data["grok"] = {"client_id": client_id, "access_token": "grok-access-0", "refresh_token": "grok-refresh-0",
+                    "expires_at": time.time() + expires_in, "email": "dev@example.com"}
+    path.write_text(json.dumps(data))
+    return path

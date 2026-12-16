@@ -23,7 +23,7 @@ except ImportError:
 
 from freehand import modelmetadata
 from freehand.runtime import auth, imagefiles, providers
-from freehand.runtime.agent import DEFAULT_CONFIG, base_model
+from freehand.runtime.agent import DEFAULT_CONFIG, base_model, grok_address
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -83,8 +83,13 @@ SERVICES: dict[str, dict[str, Any]] = {
                 "api_base": "https://api.minimax.io/v1", "model": "MiniMax-M3"},
     "minimax-cn": {"label": "MiniMax (CN)", "provider": providers.CHAT, "api_key_env": "MINIMAX_API_KEY",
                    "api_base": "https://api.minimax.cn/v1", "model": "MiniMax-M3"},
-    "xai": {"label": "xAI", "provider": providers.CHAT, "api_key_env": "XAI_API_KEY",
-            "api_base": "https://api.x.ai/v1", "model": "grok-4.7"},
+    # auth says the key signs: with auto, a Grok sign-in would whenever there is one (agent.grok_signs), as the
+    # ChatGPT sign-in would over an OpenAI key
+    "xai": {"label": "xAI", "provider": providers.CHAT, "api_key_env": auth.XAI_KEY_ENV, "auth": "api_key",
+            "api_base": auth.XAI_API_BASE, "model": "grok-4.7"},
+    # the same service on the person's SuperGrok subscription: `freehand login grok` signs in instead of a key
+    "grok": {"label": "Grok", "provider": providers.CHAT, "auth": "grok", "api_base": auth.XAI_API_BASE,
+             "model": "grok-4.7"},
     "groq": {"label": "Groq", "provider": providers.CHAT, "api_key_env": "GROQ_API_KEY",
              "api_base": "https://api.groq.com/openai/v1", "model": "openai/gpt-oss-120b"},
     "mistral": {"label": "Mistral", "provider": providers.CHAT, "api_key_env": "MISTRAL_API_KEY",
@@ -403,6 +408,10 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
     env = str(providers.key_env(cfg, prov) or "")
     if mode == "google":
         return auth.google_problem()
+    if mode == "grok":
+        if not grok_address(cfg):
+            return auth.GROK_ADDRESS
+        return None if auth.Store().has_grok_login() else f"Not signed in with Grok. Run {auth.GROK_LOGIN}."
     if mode == "none" or name == providers.CHAT:
         return None
     if str(cfg.get("api_base") or prov.api_base).rstrip("/") != prov.api_base.rstrip("/"):
@@ -569,6 +578,11 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     model = str((overrides or {}).get("model") or config.get("model") or "")
     config.update(model_changes(config, model))
     config.update(overrides or {})
+    # The settings' Grok sign-in is for xAI's own address: an address given for another service is signed the way
+    # anything else there would be, never with the person's subscription (agent.grok_signs).
+    given = overrides or {}
+    if given.get("api_base") and "auth" not in given and config.get("auth") == "grok" and not grok_address(config):
+        config["auth"] = "auto"
     config.setdefault("context_window", context_window(str(config["model"])) if config.get("model") else None)
     config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
     # Last, once the address is settled: the provider's own key only goes to the provider's own address.

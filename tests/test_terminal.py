@@ -521,6 +521,36 @@ def test_the_chatgpt_link_stands_alone_on_its_lines_and_ssh_says_how_to_come_bac
     drv.quit()
 
 
+def test_login_continues_with_grok_and_the_session_uses_it_then_logout_signs_out(tmp_path, isolated_home,
+                                                                                monkeypatch):
+    from fakes import grok_signed_in
+    url = "https://accounts.x.ai/device?user_code=WXYZ-0000"
+
+    def fake_grok_login(store, notify, sleep=None, **kw):
+        notify(url, "WXYZ-0000")
+        grok_signed_in(isolated_home)
+        return store.grok()
+    opened, copied = [], []
+    monkeypatch.setattr(auth, "grok_login", fake_grok_login)
+    monkeypatch.setattr(auth, "grok_logout", lambda store: store.grok() is not None)
+    monkeypatch.setattr(ui.cli, "remote_sign_in", lambda port=None: None)
+    monkeypatch.setattr("webbrowser.open", opened.append)
+    monkeypatch.setattr(ui.tui, "copy_to_clipboard", lambda text, output: copied.append(text))
+    drv = Session(session.create(tmp_path, interactive=True), tmp_path)
+    drv.asked("Set up Freehand")
+    drv.send("\x1b[B" * 5 + "\r")                                 # Continue with Grok
+    drv.back()
+    said(drv, "Signed in with Grok as dev@example.com; new sessions use it.")
+    assert "Confirm the code WXYZ-0000 on xAI's page:" in drv.out and opened == copied == [url]
+    cfg = drv.app.agent.cfg                                       # the session without credentials gave way
+    assert (cfg["provider"], cfg["auth"], cfg["model"]) == ("openai-chat", "grok", "grok-4.7")
+    assert session.credentials_problem(cfg) is None and ui.plan_text(drv.app.agent) == "Using SuperGrok plan"
+    drv.send("/logout\r")                                         # the only credential: no question
+    said(drv, "Signed out of Grok.")
+    drv.back()
+    drv.quit()
+
+
 def test_login_lists_the_ways_and_esc_leaves_everything_as_it_was(tmp_path, isolated_home, monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     drv = Session(session.create(tmp_path, interactive=True), tmp_path)

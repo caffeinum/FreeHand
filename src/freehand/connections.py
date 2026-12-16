@@ -24,6 +24,8 @@ def label(config: dict) -> str:
         return "GitHub Copilot"
     if config.get("gateway"):
         return "Gateway"
+    if config.get("auth") == "grok":                    # service_of() answers xAI's key preset for its address
+        return session.SERVICES["grok"]["label"]
     name, base, env = identity(config)[:3]
     found = session.service_of(name, base)
     if found and env == identity(session.SERVICES[found])[2]:
@@ -36,7 +38,11 @@ def identity(config: dict) -> tuple:
     prov = providers.get(name)
     base = str(config.get("api_base") or prov.api_base).rstrip("/")
     mode = config.get("auth") or "auto"
-    if mode == "auto" and (name != providers.RESPONSES or base != prov.api_base.rstrip("/")):
+    # auto is a key everywhere but at the two addresses where a sign-in signs instead (agent.plan_signs, grok_signs):
+    # there, choosing the key (auth api_key) is another connection
+    sign_in_here = ((name == providers.RESPONSES and base == prov.api_base.rstrip("/"))
+                    or (name == providers.CHAT and base == auth.XAI_API_BASE))
+    if mode == "auto" and not sign_in_here:
         mode = "api_key"
     return (name, base, providers.key_env(config, prov) or "", mode,
             config.get("gateway"))
@@ -104,9 +110,11 @@ def credential(config: dict) -> dict:
     if mode == "none":
         source = "none"
     else:
-        from freehand.runtime.agent import plan_signs
+        from freehand.runtime.agent import grok_signs, plan_signs
         if plan_signs(config):
             source = "sign-in" if auth.Store().has_login() else ""
+        elif grok_signs(config):
+            source = "sign-in" if auth.Store().has_grok_login() else ""
         elif os.environ.get(env):
             source = "environment"
         elif auth.Store().api_keys().get(env):
@@ -177,6 +185,9 @@ def validate(config: Any) -> dict:
         require(config["provider"] == providers.RESPONSES and not config.get("gateway")
                 and (config.get("api_base") or "https://api.openai.com/v1").rstrip("/")
                 == "https://api.openai.com/v1", "ChatGPT sign-in requires the official OpenAI Responses endpoint.")
+    if config.get("auth") == "grok":
+        require(config["provider"] == providers.CHAT and not config.get("gateway")
+                and str(config.get("api_base") or "").rstrip("/") == auth.XAI_API_BASE, auth.GROK_ADDRESS)
     if config.get("api_base"):
         require("{" not in str(config["api_base"]), "Fill in the region, resource or project in the service's address.")
         config["api_base"] = endpoint(config["api_base"])
@@ -258,9 +269,9 @@ def mutate(request: dict) -> dict:
             require(cid or len(profiles) < 100, "At most 100 connections may be saved.")
             cid = cid or uuid.uuid4().hex[:12]
             # Custom connections get isolated credentials unless the person explicitly shares a variable (and those
-            # signed by a sign-in, Copilot's or Google's, take none).
+            # signed by a sign-in, Copilot's, Google's or Grok's, take none).
             if (not config.get("api_key_env") and not config.get("gateway") and cid != "current"
-                    and config["provider"] != providers.COPILOT and config.get("auth") != "google"):
+                    and config["provider"] != providers.COPILOT and config.get("auth") not in ("google", "grok")):
                 config["api_key_env"] = f"FREEHAND_CONNECTION_{cid.upper()}_API_KEY"
             previous = profiles.get(cid)
             check_required = (previous is None or identity(previous["config"]) != identity(config)

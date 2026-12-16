@@ -234,9 +234,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "api_base": "OpenAI-compatible Responses API base URL including the version; POST {api_base}/responses",
         "provider": "openai-responses | anthropic | openai-chat: the API, and the native format of transcript.json",
         "api_key_env": "environment variable holding the API key; unset = no key (e.g. behind a proxy)",
-        "auth": "auto | chatgpt | api_key | google | none: auto uses the ChatGPT sign-in (`freehand login`) when there "
-                "is one, otherwise the API key from api_key_env, otherwise no Authorization header; google sends an "
-                "access token from the Google Cloud sign-in (Vertex AI)",
+        "auth": "auto | chatgpt | grok | api_key | google | none: auto uses the ChatGPT sign-in (`freehand login`) "
+                "at OpenAI's own address and the Grok sign-in (`freehand login grok`) at xAI's, when there is one, "
+                "otherwise the API key from api_key_env, otherwise no Authorization header; google sends an access "
+                "token from the Google Cloud sign-in (Vertex AI)",
         "stream": "stream responses as server-sent events; always on with a ChatGPT sign-in, which requires it",
         "prompt_cache_key": "send the session ID as prompt_cache_key and as the session_id header, so the provider routes "
                             "every turn of the session to the same prompt cache",
@@ -710,6 +711,28 @@ def plan_signs(cfg: dict[str, Any]) -> bool:
     return _auth.Store().has_login()
 
 
+def grok_address(cfg: dict[str, Any]) -> bool:
+    """Whether this config's calls go straight to xAI's own Chat Completions endpoint, the only place the Grok sign-in
+    is ever sent."""
+    return (str(cfg.get("provider") or _providers.RESPONSES) == _providers.CHAT and not cfg.get("gateway")
+            and str(cfg.get("api_base") or "").rstrip("/") == _auth.XAI_API_BASE)
+
+
+def grok_signs(cfg: dict[str, Any]) -> bool:
+    """Whether the Grok sign-in signs this config's calls. Never anywhere but xAI's own address, whatever auth says:
+    the token is the person's subscription. There, auth "grok" asks for it outright, and auto takes it unless the
+    config names a key of its own, as plan_signs keeps the ChatGPT token."""
+    if not grok_address(cfg):
+        return False
+    mode = str(cfg.get("auth") or "auto")
+    if mode != "auto":
+        return mode == "grok"
+    env = cfg.get("api_key_env")
+    if env and env != _auth.XAI_KEY_ENV and _providers.api_key(str(env)):
+        return False
+    return _auth.Store().has_grok_login()
+
+
 class Agent:
     # Session metadata can retain an older version after an upgrade.
     user_agent = f"freehand/{VERSION}"
@@ -1112,14 +1135,19 @@ class Agent:
 
     # ---- model ------------------------------------------------------------------------------------------------------ #
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
-        """The secret for the next call and which credential it is: "chatgpt", "google", "api_key" or "none"."""
+        """The secret for the next call and which credential it is: "chatgpt", "grok", "google", "api_key" or
+        "none"."""
         if self.provider.name == _providers.COPILOT:
             return None, "copilot"
         mode = str(self.cfg.get("auth") or "auto")
         if mode == "google":
             return _auth.google_token(force_refresh), "google"
+        if mode == "grok" and not grok_address(self.cfg):
+            raise _auth.NeedLogin(_auth.GROK_ADDRESS)
         if plan_signs(self.cfg):
             return _auth.Store().access_token(force_refresh), "chatgpt"
+        if grok_signs(self.cfg):
+            return _auth.Store().grok_token(force_refresh), "grok"
         if mode in ("auto", "api_key"):
             key = _providers.api_key(_providers.key_env(self.cfg, self.provider))
             if key:
@@ -1243,6 +1271,9 @@ class Agent:
             return f"No answer from {host}{retried}: {detail}"
         if status == 401 and self.provider.name == _providers.COPILOT:
             return "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again."
+        if status == 401 and self.meta.get("auth") == "grok":
+            return (f"{host} did not accept the Grok sign-in (HTTP 401): {detail} "
+                    f"Run {_auth.GROK_LOGIN} to sign in again.")
         if status == 401:
             if not chatgpt and not env:
                 # nothing was sent to refuse: the provider's own key stays with the provider's own address
@@ -1302,7 +1333,7 @@ class Agent:
             except _providers.HTTPStatusError as exc:
                 self._check_cancel()
                 last = ModelError(exc.status, exc.body)
-                if exc.status == 401 and kind in ("chatgpt", "google") and not refreshed:
+                if exc.status == 401 and kind in ("chatgpt", "grok", "google") and not refreshed:
                     refreshed = force_refresh = True
                     continue
                 if last.code in NON_RETRYABLE_CODES:

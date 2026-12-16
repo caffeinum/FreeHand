@@ -43,7 +43,7 @@ from rich.text import Text
 from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, session,
                       style, tui, usercommands)
 from freehand.runtime import auth, providers
-from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part, plan_signs
+from freehand.runtime.agent import Agent, Cancelled, SessionBusy, grok_signs, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.terminal_theme import TerminalTheme
 
@@ -187,7 +187,7 @@ def cost_text(agent: Agent, long: bool = True) -> str:
     m = agent.meta
     if not m.get("cost_known", True) or not m["input_tokens"]:
         return ""
-    if m.get("auth") == "chatgpt":
+    if m.get("auth") in auth.SUBSCRIPTIONS:
         return f"≈${m['cost_usd']:.2f}" + (" at API prices" if long else "")
     return f"${m['cost_usd']:.2f}"
 
@@ -225,7 +225,7 @@ def key_text(env: str) -> str:
         env and providers.api_key(env) else ""
 
 
-PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot")      # subscriptions: paid by the month, not by the token
+PLAN_SERVICES = ("ChatGPT plan", "SuperGrok plan", "GitHub Copilot")      # paid by the month, not by the token
 
 
 def service_text(cfg: dict[str, Any], kind: str = "") -> str:
@@ -246,6 +246,8 @@ def service_text(cfg: dict[str, Any], kind: str = "") -> str:
     if provider == "anthropic":
         return "Anthropic API"
     if provider == "openai-chat":
+        if kind == "grok" or (not kind and grok_signs(cfg)):
+            return "SuperGrok plan"
         for spec in session.SERVICES.values():
             if spec["provider"] == provider and str(spec.get("api_base") or "").rstrip("/") == base:
                 return f"{spec['label']} API"
@@ -274,9 +276,11 @@ def plan_text(agent: Agent) -> str:
                 else "Anthropic API · no key: freehand login anthropic")
     if provider == providers.COPILOT:
         return "Using GitHub Copilot subscription (official SDK)"
-    if provider == "openai-chat":
-        return f"{agent.cfg.get('api_base') or 'set api_base'} · {key_text(env) or 'no API key'}"
     kind = agent.meta.get("auth") or ""
+    if provider == "openai-chat":
+        if kind == "grok" or (not kind and grok_signs(agent.cfg)):
+            return "Using SuperGrok plan"
+        return f"{agent.cfg.get('api_base') or 'set api_base'} · {key_text(env) or 'no API key'}"
     if kind == "chatgpt" or (not kind and plan_signs(agent.cfg)):
         return f"Using ChatGPT plan · Manage usage: {auth.USAGE_URL}"
     if key_text(env):
@@ -2357,16 +2361,20 @@ class Interactive:
         acct = store.active()
         found = []
         chatgpt = self.agent.meta.get("auth") == "chatgpt" or plan_signs(self.agent.cfg)
+        grok = self.agent.meta.get("auth") == "grok" or grok_signs(self.agent.cfg)
         env = str(self.agent.cfg.get("api_key_env") or "")
         if acct and acct.get("refresh_token"):
             found.append(f"ChatGPT sign-in ({acct.get('email') or acct.get('subject')})"
                          + ("" if acct.get("plan_usage") else ", plan usage not enabled") + (" (in use)" * chatgpt))
+        if store.has_grok_login():
+            email = store.grok().get("email")
+            found.append("Grok sign-in" + (f" ({email})" if email else "") + (" (in use)" * grok))
         from freehand.runtime import copilot
         if copilot.ready():
             found.append("GitHub Copilot (official runtime)")
         saved = store.api_keys()
         for name in sorted({v[2] for v in cli.KEY_SERVICES.values()} | set(saved)):
-            used = " (in use)" if name == env and not chatgpt else ""
+            used = " (in use)" if name == env and not chatgpt and not grok else ""
             if os.environ.get(name):
                 found.append(f"{name} in the environment{used}")
             elif name in saved:
@@ -2611,7 +2619,8 @@ class Interactive:
                 ("Paste an OpenAI API key", "kept in auth.json, never shown"),
                 ("Paste an Anthropic API key", "for Claude models; kept the same way"),
                 ("Another service: OpenRouter, DeepSeek, Gemini…", "paste its API key; or a gateway or local server"),
-                ("Continue with GitHub Copilot", "your Copilot subscription; requires the optional official SDK")]
+                ("Continue with GitHub Copilot", "your Copilot subscription; requires the optional official SDK"),
+                ("Continue with Grok", "your SuperGrok subscription; a code to confirm on xAI's page")]
         pick = self.select("Set up Freehand" if missing else "Sign in", rows, filterable=False,
                            subtitle=("Nothing to sign requests with yet. " if missing else "")
                            + "Pick how the model is reached; /login brings this list back.")
@@ -2647,6 +2656,8 @@ class Interactive:
                 self.say("Copilot sign-in cancelled; nothing was saved.", "dim")
         elif pick == 0:
             self.login_chatgpt()
+        elif pick == 5:
+            self.login_grok()
         elif pick in (1, 2):
             self.login_key(("openai", "anthropic")[pick - 1])
         ready = self.adopt_credentials() if pick is not None else not missing
@@ -2688,6 +2699,41 @@ class Interactive:
         if first:
             self.say("You're using your ChatGPT plan — Freehand's requests count toward your ChatGPT plan "
                      f"usage. Manage usage: {auth.USAGE_URL}", "bold")
+
+    def login_grok(self) -> None:
+        """xAI's device sign-in: its page and the code to confirm there. It was picked by name, so new sessions use
+        Grok without a second question."""
+        remote = cli.remote_sign_in() is not None          # a browser opened here would not be the person's
+        stop = threading.Event()
+
+        def notify(url: str, code: str) -> None:
+            self.say(f"Confirm the code {code} on xAI's page:")
+            # The link as one line of its own with nothing before it: copied from the screen, it still opens.
+            self.c.print(Text(url, style="accent"), overflow="fold", crop=False)
+            if self.prompt is not None:
+                tui.copy_to_clipboard(url, self.prompt.app.output)
+                self.say("The link is on the clipboard too.", "dim")
+            if not remote:
+                import webbrowser
+                webbrowser.open(url)
+
+        def pause(seconds: float) -> None:
+            if stop.wait(seconds):
+                raise auth.AuthError("stopped waiting for the code")
+        try:
+            done, record = self.wait("Waiting for the code to be confirmed",
+                                     lambda: auth.grok_login(auth.Store(), notify, sleep=pause))
+        except auth.AuthError as exc:
+            self.say(f"Grok sign-in failed: {exc}", "err")
+            return
+        if not done:
+            stop.set()
+            self.say("Stopped waiting for the code; Grok is not signed in.", "dim")
+            return
+        dropped = session.set_default_provider(providers.CHAT, session.service_settings("grok"))
+        gone = f" (removed the previous provider's {', '.join(dropped)})" if dropped else ""
+        self.say("Signed in with Grok" + (f" as {record['email']}" if record.get("email") else "")
+                 + f"; new sessions use it{gone}.", "ok")
 
     def ask_places(self, service: str, label: str) -> dict[str, str] | None:
         """What the service's address leaves open (a region, a resource, a project); None when the person stops or
@@ -2787,6 +2833,8 @@ class Interactive:
         found: list[tuple[str, str, str]] = []            # (what to remove, label, detail)
         if acct and acct.get("refresh_token"):
             found.append(("chatgpt", "ChatGPT sign-in", str(acct.get("email") or "")))
+        if store.grok():
+            found.append(("grok", "Grok sign-in", str(store.grok().get("email") or "")))
         for name in sorted(store.api_keys()):
             service = next((v[0] for v in cli.KEY_SERVICES.values() if v[2] == name), None)
             found.append((name, f"{service} API key" if service else f"API key {name}", f"saved as {name}"))
@@ -2809,6 +2857,11 @@ class Interactive:
                 self.say("Signed out of ChatGPT." if done and revoked else
                          "Signed out of ChatGPT here; revocation was not confirmed." if done else
                          "Still revoking the ChatGPT sign-in in the background.")
+            elif what == "grok":
+                done, revoked = self.wait("Revoking the Grok sign-in", lambda: auth.grok_logout(store))
+                self.say("Signed out of Grok." if done and revoked else
+                         "Signed out of Grok here; xAI did not confirm the revocation." if done else
+                         "Still revoking the Grok sign-in in the background.")
             else:
                 store.set_api_key(what, None)
                 self.say(f"Removed the saved {label}." + (f" {what} is still set in the environment and stays in use."
@@ -3174,6 +3227,8 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
         token = auth.Store().access_token()
         models = session.refresh_models(token, cfg["api_base"], timeout=5)
         return [m["slug"] for m in models if m.get("visibility", "list") == "list" and m.get("slug")]
+    if grok_signs(cfg):
+        return [m["slug"] for m in auth.list_models(auth.Store().grok_token(), cfg["api_base"])]
     key = None if cfg.get("auth") == "none" else providers.api_key(str(cfg.get("api_key_env") or ""))
     if provider == "anthropic":
         if not key:
@@ -3263,7 +3318,7 @@ def session_rows(found: list[dict[str, Any]], folders: bool = False) -> list[tup
         m = s.get("meta") or {}
         cost = ""
         if m.get("cost_known", True) and float(m.get("cost_usd") or 0) >= 0.01:
-            cost = f" · {'≈' if m.get('auth') == 'chatgpt' else ''}${float(m.get('cost_usd') or 0):.2f}"
+            cost = f" · {'≈' if m.get('auth') in auth.SUBSCRIPTIONS else ''}${float(m.get('cost_usd') or 0):.2f}"
         calls = f"{s['turns']} call{'s' * (s['turns'] != 1)}"
         title = s["title"] or "(no title)"
         if folders:                                  # the folder first, and a title short enough to leave it room

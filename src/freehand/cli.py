@@ -103,6 +103,13 @@ def key_target(args: argparse.Namespace) -> tuple[str, str | None, str] | None:
     return KEY_SERVICES.get(args.service)
 
 
+def other_credentials(store: auth.Store) -> bool:
+    """Whether Freehand already has anything to sign requests with: a sign-in, Copilot, or a service's key."""
+    from freehand.runtime import copilot
+    return (store.has_login() or store.has_grok_login() or copilot.ready()
+            or any(providers.api_key(v[2]) for v in KEY_SERVICES.values()))
+
+
 def save_key(label: str, provider: str | None, name: str, key: str, default: bool = False,
              service: str | None = None, places: dict[str, str] | None = None,
              model: str | None = None) -> tuple[list[str], bool]:
@@ -111,8 +118,7 @@ def save_key(label: str, provider: str | None, name: str, key: str, default: boo
     person, and whether another provider/service is still the default."""
     from freehand import session
     store = auth.Store()
-    from freehand.runtime import copilot
-    others = store.has_login() or copilot.ready() or any(providers.api_key(v[2]) for v in KEY_SERVICES.values())
+    others = other_credentials(store)
     store.set_api_key(name, key)
     said = [f"Saved in {store.path} (only your account can read it). It is used when "
             f"{name} is not set in the environment."]
@@ -264,9 +270,42 @@ def login_copilot(args: argparse.Namespace) -> int:
     return 0
 
 
+def login_grok(args: argparse.Namespace) -> int:
+    """xAI's device sign-in: a code to confirm on xAI's page, in a browser on this machine or any other. Like a first
+    key, the first credential there is decides the provider of new sessions."""
+    from freehand import session
+    store = auth.Store()
+    others = other_credentials(store)
+
+    def notify(url: str, code: str) -> None:
+        print(f"Open {url} and confirm the code {code}.", flush=True)
+        if not args.no_browser:
+            import webbrowser
+            webbrowser.open(url)
+    try:
+        record = auth.grok_login(store, notify)
+    except auth.AuthError as exc:
+        print(f"Grok sign-in failed: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nStopped waiting; nothing was saved.", file=sys.stderr)
+        return 1
+    print("Signed in with Grok" + (f" as {record['email']}." if record.get("email") else "."))
+    print("Requests to xAI with this sign-in count toward your SuperGrok subscription's usage.")
+    if args.default or not others:
+        dropped = session.set_default_provider(providers.CHAT, session.service_settings("grok"))
+        print("New sessions use Grok" + (f" (removed the previous provider's {', '.join(dropped)} from "
+                                         f"{session.settings_path()})." if dropped else "."))
+    elif not runtime.grok_signs(session.load_settings()):
+        print("Make it the provider of new sessions with `freehand login grok --default`.")
+    return 0
+
+
 def cmd_login(args: argparse.Namespace) -> int:
     if args.service == "copilot" and not args.key_env:
         return login_copilot(args)
+    if args.service == "grok" and not args.key_env:
+        return login_grok(args)
     if args.service in GOOGLE_SERVICES and not args.key_env:
         return login_google(args)
     target = key_target(args)
@@ -312,6 +351,14 @@ def cmd_logout(args: argparse.Namespace) -> int:
         print("To revoke authorization, use GitHub Settings > Applications > Authorized OAuth Apps.")
         return 0
     store = auth.Store()
+    if args.service == "grok" and not args.key_env:
+        if not store.grok():
+            print("Not signed in with Grok.")
+        elif auth.grok_logout(store):
+            print("Signed out of Grok; xAI revoked the sign-in.")
+        else:
+            print("Signed out of Grok here, but xAI did not confirm that it revoked the sign-in.")
+        return 0
     target = key_target(args)
     if target:
         print(f"Removed the saved {target[0]} API key." if store.set_api_key(target[2], None)
@@ -346,6 +393,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"Access token: {'valid for %d min' % (left // 60) if left > 0 else 'expired'} (refreshed automatically)")
     else:
         print("Not signed in with ChatGPT (`freehand login`).")
+    grok = store.grok() if store.has_grok_login() else None
+    if grok:
+        print("Signed in with Grok" + (f" as {grok['email']}" if grok.get("email") else ""))
+        left = float(grok["expires_at"]) - time.time()
+        print(f"Grok access token: {'valid for %d min' % (left // 60) if left > 0 else 'expired'} "
+              "(refreshed automatically)")
     saved = store.api_keys()
     names = sorted({v[2] for v in KEY_SERVICES.values()} | set(saved))
     found = [(n, "environment" if os.environ.get(n) else "saved") for n in names if os.environ.get(n) or n in saved]
@@ -361,7 +414,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"Provider of new sessions: {settings.get('provider') or providers.RESPONSES}"
           + (" (through the gateway in config.json)" if session.gateway() else ""))
     print(f"Credentials: {store.path}")
-    return 0 if signed_in or found or copilot_ready else 1
+    return 0 if signed_in or grok or found or copilot_ready else 1
 
 
 def cmd_models(args: argparse.Namespace) -> int:
@@ -399,8 +452,12 @@ def cmd_models(args: argparse.Namespace) -> int:
     if not base:
         print('This provider has no address of its own: set "api_base" in config.json.', file=sys.stderr)
         return 1
+    signing = {"provider": name, "api_base": base, "api_key_env": env or None,
+               "auth": settings.get("auth") if mine and not gw else None}
     try:
-        if name == providers.RESPONSES and not gw and auth.Store().has_login():
+        if not gw and runtime.grok_signs(signing):
+            models = auth.list_models(auth.Store().grok_token(), base)
+        elif name == providers.RESPONSES and not gw and auth.Store().has_login():
             # Not shortened: the server rotates the refresh token before it answers, so a refresh cut off at 5 s
             # leaves a retired token behind and the next refresh signs the person out.
             token = auth.Store().access_token()
@@ -460,6 +517,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         ("api_base", getattr(args, "api_base", None) or preset.get("api_base")),
         ("api_key_env", getattr(args, "api_key_env", None) or preset.get("api_key_env")),
         ("model", model_arg or preset.get("model")),
+        ("auth", preset.get("auth")),                       # grok: the check is of the sign-in, never a key
     ) if v}
     cfg = sess.new_config(Path.cwd(), interactive=False, overrides=overrides)
     prov_name = str(cfg.get("provider") or providers.RESPONSES)
@@ -502,7 +560,8 @@ def cmd_check(args: argparse.Namespace) -> int:
                 copilot.remember(result["status"])
                 listed = result["models"]
             else:
-                listed = sess.refresh_models(key or "", base, prov_name)
+                token = store.grok_token() if runtime.grok_signs(cfg) else key
+                listed = sess.refresh_models(token or "", base, prov_name)
             slugs = [str(m.get("slug")) for m in listed if m.get("slug")]
             report(bool(slugs), f"{len(slugs)} models listed (sample: {', '.join(slugs[:6]) or 'none'})")
         except Exception as exc:  # noqa: BLE001
@@ -1237,10 +1296,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--api-key-env", help="environment variable that holds the API key")
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
-                                     "`login openai`, `login anthropic`, or sign in with `login copilot`")
-    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *KEY_SERVICES,
+                                     "`login openai`, `login anthropic`, or sign in with `login copilot` or "
+                                     "`login grok`")
+    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", "grok", *KEY_SERVICES,
                                                                      *GOOGLE_SERVICES],
-                   help="chatgpt (the default) signs in through the browser; openai and anthropic ask for an API key; "
+                   help="chatgpt (the default) signs in through the browser; grok signs in to your SuperGrok "
+                        "subscription with a code confirmed on xAI's page; openai and anthropic ask for an API key; "
                         "vertex and vertex-claude use the Google Cloud sign-in")
     p.add_argument("--key-env", metavar="NAME", help="save a key under this variable's name instead, for a gateway "
                    'or another service that config.json names with "api_key_env"')
@@ -1255,8 +1316,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--allow-plaintext", action="store_true", help="copilot: agree, without being asked, that the "
                    "GitHub sign-in is kept in a file under Freehand's home instead of the system keychain")
     p.set_defaults(func=cmd_login)
-    p = sub.add_parser("logout", help="revoke and remove the ChatGPT sign-in, or remove a saved API key")
-    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *KEY_SERVICES])
+    p = sub.add_parser("logout", help="revoke and remove the ChatGPT or Grok sign-in, or remove a saved API key")
+    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", "grok", *KEY_SERVICES])
     p.add_argument("--key-env", metavar="NAME", help="remove the key saved under this variable's name")
     p.set_defaults(func=cmd_logout)
     sub.add_parser("status", help="show the sign-in and which API keys are there").set_defaults(func=cmd_status)
@@ -1336,7 +1397,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("update", help="upgrade Freehand with the tool that installed it (uv, pipx or pip)").set_defaults(
         func=cmd_update)
     p = sub.add_parser("check", help="live check of a provider or sign-in with a tiny agent run")
-    p.add_argument("service", nargs="?", choices=[*KEY_SERVICES], help="service preset (e.g. gemini, deepseek)")
+    p.add_argument("service", nargs="?", choices=[*KEY_SERVICES, "grok"],
+                   help="service preset (e.g. gemini, deepseek, grok)")
     p.add_argument("--provider", default=argparse.SUPPRESS, choices=list(providers.PROVIDERS))
     p.add_argument("--api-base", default=argparse.SUPPRESS, help="API base URL")
     p.add_argument("--api-key-env", default=argparse.SUPPRESS, help="environment variable holding the API key")
