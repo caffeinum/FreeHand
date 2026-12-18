@@ -138,3 +138,75 @@ def test_usage_rows_say_which_service_and_whether_a_plan_paid(client):
     config.update(provider="openai-responses", api_base="https://api.openai.com/v1")
     (c.dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
     assert (row()["service"], row()["plan"]) == ("ChatGPT plan", True)
+
+
+# ---- Grok: the SuperGrok plan's weekly pool, from a fake of the grok CLI's proxy -------------------------------- #
+BILLING = {"config": {"currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "start": "2026-12-14T23:28:08.375+00:00",
+                                        "end": "2026-12-21T23:28:08.375+00:00"},
+                      "creditUsagePercent": 13.0, "isUnifiedBillingUser": True,
+                      "productUsage": [{"product": "GrokBot", "usagePercent": 11.0}]}}
+
+
+@pytest.fixture()
+def grok_proxy(monkeypatch, isolated_home):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from fakes import grok_signed_in
+    state = {"billing": (200, BILLING), "settings": (200, {"subscription_tier_display": "SuperGrok Plus"}),
+             "seen": []}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            state["seen"].append((self.path, self.headers.get("Authorization"),
+                                  self.headers.get("x-grok-client-version")))
+            status, body = state["billing" if self.path.startswith("/v1/billing") else "settings"]
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    monkeypatch.setenv("FREEHAND_GROK_PROXY_BASE", f"http://127.0.0.1:{httpd.server_address[1]}")
+    grok_signed_in(isolated_home)
+    limits._cache.clear()
+    yield state
+    limits._cache.clear()
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def test_grok_limits_are_the_weekly_pool_the_proxy_reports_to_the_sign_in(grok_proxy):
+    found = limits.read("grok")
+    assert found["state"] == "ok" and found["plan"] == "SuperGrok Plus" and found["service"] == "SuperGrok plan"
+    assert found["windows"] == [{"id": "weekly", "used_percent": 13.0, "minutes": 10080,
+                                 "resets_at": 1797895688.375}]
+    assert {(p.split("?")[0], auth, v) for p, auth, v in grok_proxy["seen"]} == {
+        ("/v1/billing", "Bearer grok-access-0", "1.0.0"), ("/v1/settings", "Bearer grok-access-0", "1.0.0")}
+
+
+def test_grok_usage_left_out_at_zero_reads_as_none_used(grok_proxy):
+    config = {k: v for k, v in BILLING["config"].items() if k != "creditUsagePercent"}
+    grok_proxy["billing"] = (200, {"config": config})
+    assert limits.read("grok")["windows"][0]["used_percent"] == 0.0
+
+
+@pytest.mark.parametrize("answer, state", [
+    ((401, {"error": "Invalid or expired credentials"}), "signed_out"),
+    ((200, {"error": "Your Grok CLI version (none) is outdated"}), "error"),
+    ((200, {"config": {"creditUsagePercent": 5}}), "error"),
+])
+def test_grok_limits_say_why_there_is_no_ring(grok_proxy, answer, state):
+    grok_proxy["billing"] = answer
+    found = limits.read("grok")
+    assert found["state"] == state and "windows" not in found and found["detail"]
+
+
+def test_grok_limits_without_a_sign_in_ask_for_one(isolated_home):
+    limits._cache.clear()
+    found = limits.read("grok", fresh=True)
+    assert found["state"] == "signed_out" and found["login"] == "freehand login grok"

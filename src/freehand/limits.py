@@ -12,6 +12,8 @@ or a state that says why there is nothing: "missing" (the program that knows is 
 ChatGPT: the sign-in's own token cannot read the plan's limits (api.openai.com reports none, checked 2026-12-05), but
 the Codex CLI can, through its app server (`account/rateLimits/read`). So that is asked, when it is installed and
 signed in; its numbers are those of the account Codex is signed in to.
+
+Grok: the Grok sign-in's own token reads the plan's weekly pool from the proxy the grok CLI uses (checked 2026-12-17).
 """
 from __future__ import annotations
 
@@ -21,6 +23,9 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -32,6 +37,11 @@ INSTALL_TIMEOUT_S = 300
 CACHE_S = 60                    # the page may be opened often; the service is asked at most this often
 CODEX_INSTALL = "npm install -g @openai/codex"
 CODEX_LOGIN = "codex login"
+GROK_PROXY = "https://cli-chat-proxy.grok.com"
+GROK_TIMEOUT_S = 15
+GROK_LOGIN = "freehand login grok"
+# the proxy refuses clients below a minimum grok CLI version (0.1.202 in 2026-08); this clears it, as in opencode-quota
+GROK_CLIENT_VERSION = "1.0.0"
 
 _cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _lock = threading.Lock()
@@ -157,7 +167,70 @@ def chatgpt() -> dict[str, Any]:
     return {**base, "state": "ok", "plan": str(snapshot.get("planType") or ""), "windows": windows}
 
 
-READERS: dict[str, Callable[[], dict[str, Any]]] = {"chatgpt": chatgpt}
+def grok_proxy() -> str:
+    return (os.environ.get("FREEHAND_GROK_PROXY_BASE") or GROK_PROXY).rstrip("/")
+
+
+def _grok_get(path: str, token: str) -> dict[str, Any]:
+    request = urllib.request.Request(f"{grok_proxy()}{path}", headers={
+        "Authorization": f"Bearer {token}", "Accept": "application/json", "X-XAI-Token-Auth": "xai-grok-cli",
+        "x-grok-client-version": GROK_CLIENT_VERSION})
+    try:
+        with urllib.request.urlopen(request, timeout=GROK_TIMEOUT_S) as resp:
+            body = json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        body = json.loads(exc.read() or b"{}")
+        raise GrokRefused(exc.code, str(body.get("error") or f"HTTP {exc.code}")) from None
+    if not isinstance(body, dict):
+        raise ValueError(f"{path} did not answer with a JSON object")
+    if body.get("error"):                   # the proxy's version gate answers 200 with an error
+        raise GrokRefused(200, str(body["error"]))
+    return body
+
+
+class GrokRefused(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def _epoch(stamp: Any) -> float | None:
+    if not isinstance(stamp, str) or not stamp:
+        return None
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+
+
+def grok() -> dict[str, Any]:
+    """The SuperGrok plan's weekly pool, as the grok CLI's own proxy reports it to the same sign-in
+    (xai-org/grok-build, extensions/billing.rs). One pool covers chat, the API and Grok Build alike."""
+    base = {"source": "xAI", "service": "SuperGrok plan"}
+    try:
+        token = auth.Store().grok_token()
+    except auth.NeedLogin as exc:
+        return {**base, "state": "signed_out", "login": GROK_LOGIN, "detail": str(exc)}
+    try:
+        config = _grok_get("/v1/billing?format=credits", token).get("config")
+        tier = _grok_get("/v1/settings", token).get("subscription_tier_display")
+    except GrokRefused as exc:
+        state = "signed_out" if exc.status in (401, 403) else "error"
+        return {**base, "state": state, "login": GROK_LOGIN, "detail": str(exc)[:200]}
+    except (OSError, ValueError, auth.AuthError) as exc:
+        return {**base, "state": "error", "detail": str(exc)[:200]}
+    period = config.get("currentPeriod") if isinstance(config, dict) else None
+    if not isinstance(period, dict):
+        return {**base, "state": "error", "detail": "xAI returned no usage period for this account."}
+    start, end = _epoch(period.get("start")), _epoch(period.get("end") or config.get("billingPeriodEnd"))
+    kind = str(period.get("type") or "").removeprefix("USAGE_PERIOD_TYPE_").lower() or "period"
+    used = config.get("creditUsagePercent", 0.0)        # proto3 leaves a zero out
+    if not isinstance(used, (int, float)):
+        return {**base, "state": "error", "detail": "xAI's usage percent is not a number."}
+    return {**base, "state": "ok", "plan": str(tier or ""), "windows": [{
+        "id": kind, "used_percent": max(0.0, min(100.0, float(used))),
+        "minutes": round((end - start) / 60) if start is not None and end is not None else None,
+        "resets_at": end}]}
+
+
+READERS: dict[str, Callable[[], dict[str, Any]]] = {"chatgpt": chatgpt, "grok": grok}
 
 
 INSTALLERS: dict[str, Callable[[], dict[str, Any]]] = {"chatgpt": install_codex}
