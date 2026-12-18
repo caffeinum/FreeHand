@@ -160,9 +160,9 @@ def grok_proxy(monkeypatch, isolated_home):
             state["seen"].append((self.path, self.headers.get("Authorization"),
                                   self.headers.get("x-grok-client-version")))
             status, body = state["billing" if self.path.startswith("/v1/billing") else "settings"]
-            data = json.dumps(body).encode()
+            data = body if isinstance(body, bytes) else json.dumps(body).encode()
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", "text/html" if isinstance(body, bytes) else "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -172,6 +172,8 @@ def grok_proxy(monkeypatch, isolated_home):
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     monkeypatch.setenv("FREEHAND_GROK_PROXY_BASE", f"http://127.0.0.1:{httpd.server_address[1]}")
+    # the same fake answers POST /oauth2/token with 501, a refusal that is not one of the terminal OAuth codes
+    monkeypatch.setenv("FREEHAND_XAI_AUTH_BASE", f"http://127.0.0.1:{httpd.server_address[1]}")
     grok_signed_in(isolated_home)
     limits._cache.clear()
     yield state
@@ -195,15 +197,51 @@ def test_grok_usage_left_out_at_zero_reads_as_none_used(grok_proxy):
     assert limits.read("grok")["windows"][0]["used_percent"] == 0.0
 
 
+def test_grok_times_in_nanoseconds_read_on_every_python(grok_proxy):
+    period = {"type": "USAGE_PERIOD_TYPE_WEEKLY", "start": "2026-12-14T23:28:08.375123456Z",
+              "end": "2026-12-21T23:28:08.5Z"}
+    grok_proxy["billing"] = (200, {"config": {**BILLING["config"], "currentPeriod": period}})
+    window = limits.read("grok")["windows"][0]
+    assert window["minutes"] == 10080 and window["resets_at"] == 1797895688.5
+
+
 @pytest.mark.parametrize("answer, state", [
     ((401, {"error": "Invalid or expired credentials"}), "signed_out"),
+    ((401, b"<html>Unauthorized</html>"), "signed_out"),
+    ((403, b""), "signed_out"),
+    ((500, [1]), "error"),
+    ((502, "oops"), "error"),
+    ((502, b"<html>Bad Gateway</html>"), "error"),
     ((200, {"error": "Your Grok CLI version (none) is outdated"}), "error"),
     ((200, {"config": {"creditUsagePercent": 5}}), "error"),
+    ((200, {"config": {"currentPeriod": {"start": "last Monday"}}}), "error"),
+    ((200, {"config": {"currentPeriod": {"end": "2026-12-21T23:28:08"}}}), "error"),
+    ((200, b"<html>maintenance</html>"), "error"),
 ])
 def test_grok_limits_say_why_there_is_no_ring(grok_proxy, answer, state):
     grok_proxy["billing"] = answer
     found = limits.read("grok")
     assert found["state"] == state and "windows" not in found and found["detail"]
+    if answer[0] >= 400 and not (isinstance(answer[1], dict) and answer[1].get("error")):
+        assert found["detail"] == f"HTTP {answer[0]}"
+
+
+def test_grok_refresh_that_fails_for_a_passing_reason_is_an_error_of_its_own_row(grok_proxy, isolated_home):
+    from fakes import grok_signed_in
+    grok_signed_in(isolated_home, expires_in=-60)
+    found = limits.read("grok")
+    assert found["state"] == "error" and "HTTP 501" in found["detail"] and "grok-" not in found["detail"]
+    assert grok_proxy["seen"] == []
+    assert json.loads((isolated_home / "auth.json").read_text())["grok"]["refresh_token"] == "grok-refresh-0"
+
+
+def test_grok_limits_survive_a_garbled_http_answer(grok_proxy, monkeypatch):
+    import http.client
+
+    def garbled(*args, **kwargs):
+        raise http.client.BadStatusLine("garbage")
+    monkeypatch.setattr(limits.urllib.request, "urlopen", garbled)
+    assert limits.read("grok")["state"] == "error"
 
 
 def test_grok_limits_without_a_sign_in_ask_for_one(isolated_home):

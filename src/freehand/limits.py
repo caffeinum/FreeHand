@@ -17,8 +17,10 @@ Grok: the Grok sign-in's own token reads the plan's weekly pool from the proxy t
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -179,8 +181,7 @@ def _grok_get(path: str, token: str) -> dict[str, Any]:
         with urllib.request.urlopen(request, timeout=GROK_TIMEOUT_S) as resp:
             body = json.loads(resp.read())
     except urllib.error.HTTPError as exc:
-        body = json.loads(exc.read() or b"{}")
-        raise GrokRefused(exc.code, str(body.get("error") or f"HTTP {exc.code}")) from None
+        raise GrokRefused(exc.code, _refusal(exc)) from None
     if not isinstance(body, dict):
         raise ValueError(f"{path} did not answer with a JSON object")
     if body.get("error"):                   # the proxy's version gate answers 200 with an error
@@ -194,10 +195,42 @@ class GrokRefused(Exception):
         self.status = status
 
 
+def _refusal(exc: urllib.error.HTTPError) -> str:
+    """The proxy's own reason, when its error body has one; a gateway in front of it may answer with HTML instead."""
+    try:
+        body = json.loads(exc.read() or b"{}")
+    except (OSError, ValueError, http.client.HTTPException):
+        body = None
+    reason = body.get("error") if isinstance(body, dict) else None
+    return str(reason or f"HTTP {exc.code}")
+
+
+_FRACTION = re.compile(r"\.(\d+)")
+
+
 def _epoch(stamp: Any) -> float | None:
     if not isinstance(stamp, str) or not stamp:
         return None
-    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+    # proto3 JSON writes 0, 3, 6 or 9 fractional digits, and Python 3.10's fromisoformat takes only 3 or 6
+    iso = _FRACTION.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), stamp.replace("Z", "+00:00"), count=1)
+    moment = datetime.fromisoformat(iso)
+    if moment.tzinfo is None:
+        raise ValueError(f"xAI's time {stamp!r} has no time zone")
+    return moment.timestamp()
+
+
+def _grok_window(config: Any) -> dict[str, Any]:
+    period = config.get("currentPeriod") if isinstance(config, dict) else None
+    if not isinstance(period, dict):
+        raise ValueError("xAI returned no usage period for this account.")
+    start, end = _epoch(period.get("start")), _epoch(period.get("end") or config.get("billingPeriodEnd"))
+    kind = str(period.get("type") or "").removeprefix("USAGE_PERIOD_TYPE_").lower() or "period"
+    used = config.get("creditUsagePercent", 0.0)        # proto3 leaves a zero out
+    if not isinstance(used, (int, float)):
+        raise ValueError("xAI's usage percent is not a number.")
+    return {"id": kind, "used_percent": max(0.0, min(100.0, float(used))),
+            "minutes": round((end - start) / 60) if start is not None and end is not None else None,
+            "resets_at": end}
 
 
 def grok() -> dict[str, Any]:
@@ -206,28 +239,17 @@ def grok() -> dict[str, Any]:
     base = {"source": "xAI", "service": "SuperGrok plan"}
     try:
         token = auth.Store().grok_token()
+        window = _grok_window(_grok_get("/v1/billing?format=credits", token).get("config"))
+        tier = _grok_get("/v1/settings", token).get("subscription_tier_display")
     except auth.NeedLogin as exc:
         return {**base, "state": "signed_out", "login": GROK_LOGIN, "detail": str(exc)}
-    try:
-        config = _grok_get("/v1/billing?format=credits", token).get("config")
-        tier = _grok_get("/v1/settings", token).get("subscription_tier_display")
     except GrokRefused as exc:
         state = "signed_out" if exc.status in (401, 403) else "error"
         return {**base, "state": state, "login": GROK_LOGIN, "detail": str(exc)[:200]}
-    except (OSError, ValueError, auth.AuthError) as exc:
+    # a refresh that failed for a passing reason, an unreachable or garbled proxy: this row says so, the others draw
+    except (OSError, ValueError, http.client.HTTPException, auth.AuthError) as exc:
         return {**base, "state": "error", "detail": str(exc)[:200]}
-    period = config.get("currentPeriod") if isinstance(config, dict) else None
-    if not isinstance(period, dict):
-        return {**base, "state": "error", "detail": "xAI returned no usage period for this account."}
-    start, end = _epoch(period.get("start")), _epoch(period.get("end") or config.get("billingPeriodEnd"))
-    kind = str(period.get("type") or "").removeprefix("USAGE_PERIOD_TYPE_").lower() or "period"
-    used = config.get("creditUsagePercent", 0.0)        # proto3 leaves a zero out
-    if not isinstance(used, (int, float)):
-        return {**base, "state": "error", "detail": "xAI's usage percent is not a number."}
-    return {**base, "state": "ok", "plan": str(tier or ""), "windows": [{
-        "id": kind, "used_percent": max(0.0, min(100.0, float(used))),
-        "minutes": round((end - start) / 60) if start is not None and end is not None else None,
-        "resets_at": end}]}
+    return {**base, "state": "ok", "plan": str(tier or ""), "windows": [window]}
 
 
 READERS: dict[str, Callable[[], dict[str, Any]]] = {"chatgpt": chatgpt, "grok": grok}
